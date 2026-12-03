@@ -10,11 +10,16 @@ import (
 // Entry pairs a pull request with the context needed to judge whether it
 // still needs the viewer's review.
 type Entry struct {
-	PR       github.PullRequest
-	Viewer   string
-	Team     string // "org/slug", or empty when only tracking direct requests
-	Members  []string
+	PR     github.PullRequest
+	Viewer string
+	// Team is the "org/slug" the PR is judged against, or empty to judge it
+	// only as a direct request.
+	Team string
+	// Required is how many of the team's Members must approve. Zero follows
+	// GitHub's rule instead: the PR waits on the team while its request is
+	// pending, which ends when any member reviews. Members isn't needed then.
 	Required int
+	Members  []string
 	// DismissedAt is when the viewer dismissed the PR, or zero if they
 	// haven't.
 	DismissedAt time.Time
@@ -23,11 +28,14 @@ type Entry struct {
 // NeedsReview reports whether the PR belongs in the viewer's queue:
 //
 //   - the viewer is directly requested, or
-//   - the team was requested (now or at any point), fewer than Required team
-//     members have approved, and the viewer hasn't approved or requested
-//     changes.
+//   - the viewer hasn't approved or requested changes, and either the team
+//     follows GitHub's rule and its request is pending, or the team was
+//     requested (now or at any point) and fewer than Required members have
+//     approved.
 //
-// Comment-only reviews never take a PR off the queue.
+// The viewer's comment-only reviews don't take a direct request or a team
+// counting approvals off the queue. Under GitHub's rule they do, like any
+// member's review, since GitHub clears the team's request.
 func (e Entry) NeedsReview() bool {
 	if e.PR.IsDraft || e.PR.AuthorLogin() == e.Viewer {
 		return false
@@ -35,8 +43,13 @@ func (e Entry) NeedsReview() bool {
 	if e.DirectlyRequested() {
 		return true
 	}
-	_, decided := e.PR.ViewerDecidedAt()
-	return e.TeamRequested() && !decided && len(e.teamApprovals()) < e.Required
+	if _, decided := e.PR.ViewerDecidedAt(); decided || e.Team == "" {
+		return false
+	}
+	if e.Required == 0 {
+		return e.PR.TeamPending(e.Team)
+	}
+	return e.TeamRequested() && len(e.teamApprovals()) < e.Required
 }
 
 // DirectlyRequested reports whether the viewer has a pending review request,
@@ -80,9 +93,10 @@ func (e Entry) Dismissed() bool {
 }
 
 // RequiredApprovals is how many approvals this entry is waiting on. A direct
-// request waits only on the viewer's own review, whatever anyone else does.
+// request waits only on the viewer's own review, whatever anyone else does,
+// and a team following GitHub's rule waits on any one member.
 func (e Entry) RequiredApprovals() int {
-	if e.DirectlyRequested() {
+	if e.DirectlyRequested() || e.Required == 0 {
 		return 1
 	}
 	return e.Required
@@ -90,9 +104,10 @@ func (e Entry) RequiredApprovals() int {
 
 // Approvals returns the approvals counting toward RequiredApprovals: team
 // members whose latest review is an approval. Direct requests have none,
-// since the viewer's pending review is the only one that counts.
+// since the viewer's pending review is the only one that counts, and nor do
+// teams following GitHub's rule, which wait only while nobody has reviewed.
 func (e Entry) Approvals() []string {
-	if e.DirectlyRequested() {
+	if e.DirectlyRequested() || e.Required == 0 {
 		return []string{}
 	}
 	return e.teamApprovals()

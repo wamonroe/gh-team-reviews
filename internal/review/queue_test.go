@@ -13,28 +13,33 @@ import (
 	"github.com/wamonroe/gh-team-reviews/internal/github"
 )
 
-func TestQueriesWithoutTeam(t *testing.T) {
-	got := Queries("me", nil, nil)
-	want := []string{
-		"is:pr is:open archived:false draft:false user-review-requested:@me",
-		"is:pr is:open archived:false draft:false -author:@me reviewed-by:@me",
+const base = "is:pr is:open archived:false draft:false "
+
+func TestQueriesForViewerOnly(t *testing.T) {
+	mine := Queries("me", true, nil, nil)
+	if want := []string{base + "review-requested:@me", base + "-author:@me reviewed-by:@me"}; !slices.Equal(mine, want) {
+		t.Errorf("Queries(mine) = %q, want %q", mine, want)
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("Queries() = %q, want %q", got, want)
+	direct := Queries("me", false, nil, nil)
+	if want := []string{base + "user-review-requested:@me", base + "-author:@me reviewed-by:@me"}; !slices.Equal(direct, want) {
+		t.Errorf("Queries(direct) = %q, want %q", direct, want)
 	}
 }
 
-func TestQueriesChunksTeammatesAndSkipsViewer(t *testing.T) {
+func TestQueriesForRequestedAndCountedTeams(t *testing.T) {
 	members := []string{"a", "b", "me", "c", "d", "e", "f"}
-	got := Queries("me", []string{"acme/payments"}, map[string][]string{"acme/payments": members})
-
+	got := Queries("me", true, []string{"other/web"}, map[string][]string{
+		"acme/payments": members,
+		"acme/api":      {"g"},
+	})
 	want := []string{
-		"is:pr is:open archived:false draft:false user-review-requested:@me",
-		"is:pr is:open archived:false draft:false -author:@me reviewed-by:@me",
-		"is:pr is:open archived:false draft:false org:acme team-review-requested:acme/payments",
-		"is:pr is:open archived:false draft:false org:acme -author:@me -reviewed-by:@me " +
+		base + "review-requested:@me",
+		base + "-author:@me reviewed-by:@me",
+		base + "org:other team-review-requested:other/web",
+		base + "org:acme -author:@me -reviewed-by:@me (reviewed-by:g)",
+		base + "org:acme -author:@me -reviewed-by:@me " +
 			"(reviewed-by:a OR reviewed-by:b OR reviewed-by:c OR reviewed-by:d OR reviewed-by:e)",
-		"is:pr is:open archived:false draft:false org:acme -author:@me -reviewed-by:@me (reviewed-by:f)",
+		base + "org:acme -author:@me -reviewed-by:@me (reviewed-by:f)",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Queries() =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -45,14 +50,28 @@ func TestQueriesChunksTeammatesAndSkipsViewer(t *testing.T) {
 }
 
 type fakeSource struct {
-	mu       sync.Mutex
-	queries  []string
-	byPrefix map[string][]github.PullRequest
+	mu          sync.Mutex
+	viewerTeams []string
+	// byMarker answers a search containing the marker with its PRs.
+	byMarker    map[string][]github.PullRequest
+	queries     []string
+	memberCalls []string
+	teamCalls   int
 }
 
 func (f *fakeSource) Viewer(context.Context) (string, error) { return "me", nil }
 
+func (f *fakeSource) ViewerTeams(context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.teamCalls++
+	return f.viewerTeams, nil
+}
+
 func (f *fakeSource) TeamMembers(_ context.Context, team string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.memberCalls = append(f.memberCalls, team)
 	if team == "acme/other" {
 		return []string{"me", "zed"}, nil
 	}
@@ -63,12 +82,41 @@ func (f *fakeSource) SearchPullRequests(_ context.Context, query, _ string) ([]g
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queries = append(f.queries, query)
-	for marker, prs := range f.byPrefix {
+	for marker, prs := range f.byMarker {
 		if strings.Contains(query, marker) {
 			return prs, nil
 		}
 	}
 	return nil, nil
+}
+
+func (f *fakeSource) sortedQueries() []string {
+	q := slices.Clone(f.queries)
+	slices.Sort(q)
+	return q
+}
+
+func num(n int) *int { return &n }
+
+func counting(team string, required int) config.Config {
+	return config.Config{Teams: map[string]config.TeamConfig{team: {Required: num(required)}}}
+}
+
+func urls(entries []Entry) []string {
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.PR.URL)
+	}
+	return got
+}
+
+func build(t *testing.T, src *fakeSource, opts Options) Result {
+	t.Helper()
+	result, err := Build(context.Background(), src, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
 }
 
 func TestBuildDedupesFiltersAndSorts(t *testing.T) {
@@ -83,43 +131,172 @@ func TestBuildDedupesFiltersAndSorts(t *testing.T) {
 			{"state":"APPROVED","author":{"login":"alice"}},
 			{"state":"APPROVED","author":{"login":"bob"}}]}}`)
 
-	src := &fakeSource{byPrefix: map[string][]github.PullRequest{
-		"user-review-requested": {older},
+	src := &fakeSource{viewerTeams: []string{"acme/payments"}, byMarker: map[string][]github.PullRequest{
+		" review-requested:@me": {older},
 		"reviewed-by:alice":     {newer, done, older},
 	}}
+	result := build(t, src, Options{Config: counting("acme/payments", 2)})
 
-	entries, err := Build(context.Background(), src, Options{Config: config.Config{Team: "acme/payments", Required: 2}})
-	if err != nil {
-		t.Fatal(err)
+	if got := urls(result.Entries); !slices.Equal(got, []string{"u/2", "u/1"}) {
+		t.Errorf("urls = %v, want [u/2 u/1]", got)
 	}
-
-	var urls []string
-	for _, e := range entries {
-		urls = append(urls, e.PR.URL)
+	if !result.Entries[0].PR.UpdatedAt.Equal(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("unexpected first entry: %v", result.Entries[0].PR.UpdatedAt)
 	}
-	if !slices.Equal(urls, []string{"u/2", "u/1"}) {
-		t.Errorf("Build() urls = %v, want [u/2 u/1]", urls)
+	// The viewer is on the team, so review-requested:@me covers its pending
+	// requests and it needs no search of its own.
+	want := []string{
+		base + "-author:@me reviewed-by:@me",
+		base + "org:acme -author:@me -reviewed-by:@me (reviewed-by:alice OR reviewed-by:bob)",
+		base + "review-requested:@me",
 	}
-	if len(src.queries) != 4 {
-		t.Errorf("ran %d searches, want 4: %q", len(src.queries), src.queries)
+	if got := src.sortedQueries(); !slices.Equal(got, want) {
+		t.Errorf("searches =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if !entries[0].PR.UpdatedAt.Equal(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)) {
-		t.Errorf("unexpected first entry: %v", entries[0].PR.UpdatedAt)
+	if !slices.Equal(result.Teams, []string{"acme/payments"}) {
+		t.Errorf("Teams = %v", result.Teams)
 	}
 }
 
-func TestBuildWithoutTeamOnlySearchesViewerRequests(t *testing.T) {
-	src := &fakeSource{}
-	if _, err := Build(context.Background(), src, Options{Config: config.Config{Required: 2}}); err != nil {
-		t.Fatal(err)
+func TestBuildFollowsGitHubsRuleForUnlistedTeams(t *testing.T) {
+	pending := pr(t, `{"url":"u/pending","author":{"login":"dave"},
+		"reviewRequests":{"nodes":[{"requestedReviewer":{"combinedSlug":"Acme/Web"}}]}}`)
+	// A member reviewed, so GitHub cleared the request: done under GitHub's
+	// rule, even with no approvals.
+	cleared := pr(t, `{"url":"u/cleared","author":{"login":"dave"},
+		"timelineItems":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/web"}}]}}`)
+	ignored := pr(t, `{"url":"u/ignored","author":{"login":"dave"},
+		"reviewRequests":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/everyone"}}]}}`)
+
+	src := &fakeSource{
+		viewerTeams: []string{"acme/web", "acme/everyone"},
+		byMarker:    map[string][]github.PullRequest{" review-requested:@me": {pending, cleared, ignored}},
 	}
-	slices.Sort(src.queries)
-	want := []string{
-		"is:pr is:open archived:false draft:false -author:@me reviewed-by:@me",
-		"is:pr is:open archived:false draft:false user-review-requested:@me",
+	cfg := config.Config{Teams: map[string]config.TeamConfig{"acme/everyone": {Ignore: true}}}
+	result := build(t, src, Options{Config: cfg})
+
+	if got := urls(result.Entries); !slices.Equal(got, []string{"u/pending"}) {
+		t.Fatalf("urls = %v, want [u/pending]", got)
 	}
-	if !slices.Equal(src.queries, want) {
-		t.Errorf("searches = %q, want %q", src.queries, want)
+	e := result.Entries[0]
+	if e.Team != "acme/web" || e.Required != 0 || e.RequiredApprovals() != 1 || len(e.Approvals()) != 0 {
+		t.Errorf("entry team=%q required=%d approvals=%v/%d", e.Team, e.Required, e.Approvals(), e.RequiredApprovals())
+	}
+	if len(src.memberCalls) != 0 {
+		t.Errorf("looked up members of %v; GitHub's rule needs none", src.memberCalls)
+	}
+	if want := []string{base + "-author:@me reviewed-by:@me", base + "review-requested:@me"}; !slices.Equal(src.sortedQueries(), want) {
+		t.Errorf("searches = %q, want %q", src.sortedQueries(), want)
+	}
+	if !slices.Equal(result.Teams, []string{"acme/web"}) {
+		t.Errorf("Teams = %v, want [acme/web]", result.Teams)
+	}
+}
+
+func TestBuildSearchesListedTeamsYouAreNotOn(t *testing.T) {
+	src := &fakeSource{viewerTeams: []string{"acme/web"}}
+	cfg := config.Config{Teams: map[string]config.TeamConfig{"other/ops": {}}}
+	result := build(t, src, Options{Config: cfg})
+
+	if !slices.Contains(src.queries, base+"org:other team-review-requested:other/ops") {
+		t.Errorf("searches = %q, want one for other/ops", src.queries)
+	}
+	if !slices.Equal(result.Teams, []string{"acme/web", "other/ops"}) {
+		t.Errorf("Teams = %v", result.Teams)
+	}
+}
+
+func TestBuildPrefersACountingTeam(t *testing.T) {
+	// Pending for a team following GitHub's rule, and one approval short for
+	// a counting team: judged by the counting team.
+	p := pr(t, `{"url":"u/1","author":{"login":"dave"},
+		"reviewRequests":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/aaa"}}]},
+		"timelineItems":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/payments"}}]},
+		"latestOpinionatedReviews":{"nodes":[{"state":"APPROVED","author":{"login":"alice"}}]}}`)
+	src := &fakeSource{
+		viewerTeams: []string{"acme/aaa", "acme/payments"},
+		byMarker:    map[string][]github.PullRequest{" review-requested:@me": {p}},
+	}
+	result := build(t, src, Options{Config: counting("acme/payments", 2)})
+	if len(result.Entries) != 1 || result.Entries[0].Team != "acme/payments" {
+		t.Fatalf("entries = %+v, want one judged by acme/payments", result.Entries)
+	}
+}
+
+func TestBuildAppliesRepoOverridesToCountingTeamsOnly(t *testing.T) {
+	// Both PRs have the payments team requested and one payments approval.
+	// api uses the team's 2, so it stays; giving overrides it to 1, so it
+	// drops off.
+	const body = `,"author":{"login":"dave"},
+		"timelineItems":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/payments"}}]},
+		"latestOpinionatedReviews":{"nodes":[{"state":"APPROVED","author":{"login":"alice"}}]}}`
+	api := pr(t, `{"url":"u/api","repository":{"nameWithOwner":"acme/api"}`+body)
+	giving := pr(t, `{"url":"u/giving","repository":{"nameWithOwner":"acme/giving"}`+body)
+	// The override doesn't turn a team following GitHub's rule into one
+	// counting approvals.
+	web := pr(t, `{"url":"u/web","repository":{"nameWithOwner":"acme/giving"},"author":{"login":"dave"},
+		"reviewRequests":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/web"}}]}}`)
+
+	src := &fakeSource{
+		viewerTeams: []string{"acme/payments", "acme/web"},
+		byMarker:    map[string][]github.PullRequest{"reviewed-by:alice": {api, giving, web}},
+	}
+	cfg := counting("acme/payments", 2)
+	cfg.Repos = map[string]config.RepoConfig{"acme/giving": {Required: num(1)}}
+	result := build(t, src, Options{Config: cfg})
+
+	got := urls(result.Entries)
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"u/api", "u/web"}) {
+		t.Fatalf("urls = %v, want [u/api u/web]", got)
+	}
+	for _, e := range result.Entries {
+		if e.PR.URL == "u/web" && e.Required != 0 {
+			t.Errorf("u/web required = %d, want 0 (GitHub's rule)", e.Required)
+		}
+	}
+}
+
+func TestBuildWithRequiredFlagCountsEveryTeam(t *testing.T) {
+	src := &fakeSource{viewerTeams: []string{"acme/other", "acme/web"}}
+	build(t, src, Options{Required: 3})
+
+	calls := slices.Clone(src.memberCalls)
+	slices.Sort(calls)
+	if !slices.Equal(calls, []string{"acme/other", "acme/web"}) {
+		t.Errorf("member lookups = %v, want both teams", calls)
+	}
+	if !slices.Contains(src.queries, base+"org:acme -author:@me -reviewed-by:@me (reviewed-by:zed)") {
+		t.Errorf("searches = %q, want acme/other's reviewed-by search", src.queries)
+	}
+}
+
+func TestBuildWithOnlyTeam(t *testing.T) {
+	// --team="" lists only direct requests, without asking for your teams.
+	none := ""
+	src := &fakeSource{viewerTeams: []string{"acme/web"}}
+	result := build(t, src, Options{OnlyTeam: &none})
+	want := []string{base + "-author:@me reviewed-by:@me", base + "user-review-requested:@me"}
+	if got := src.sortedQueries(); !slices.Equal(got, want) || src.teamCalls != 0 || result.Teams != nil {
+		t.Errorf("searches = %q, team lookups = %d, Teams = %v", got, src.teamCalls, result.Teams)
+	}
+
+	// --team X tracks only X, by its configured rule, and searches it
+	// directly since review-requested:@me isn't used.
+	only := "Acme/Payments"
+	src = &fakeSource{viewerTeams: []string{"acme/web"}}
+	result = build(t, src, Options{OnlyTeam: &only, Config: counting("acme/payments", 2)})
+	want = []string{
+		base + "-author:@me reviewed-by:@me",
+		base + "org:acme -author:@me -reviewed-by:@me (reviewed-by:alice OR reviewed-by:bob)",
+		base + "org:acme team-review-requested:acme/payments",
+		base + "user-review-requested:@me",
+	}
+	if got := src.sortedQueries(); !slices.Equal(got, want) {
+		t.Errorf("searches =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if src.teamCalls != 0 || !slices.Equal(result.Teams, []string{"acme/payments"}) {
+		t.Errorf("team lookups = %d, Teams = %v", src.teamCalls, result.Teams)
 	}
 }
 
@@ -129,112 +306,43 @@ func TestBuildHidesDismissedUnlessIncluded(t *testing.T) {
 	hidden := pr(t, `{"url":"u/2","number":2,"repository":{"nameWithOwner":"acme/api"},"author":{"login":"dave"},
 		"timelineItems":{"nodes":[
 			{"__typename":"ReviewRequestedEvent","createdAt":"2026-01-01T00:00:00Z","requestedReviewer":{"login":"me"}}]}}`)
-	src := &fakeSource{byPrefix: map[string][]github.PullRequest{"user-review-requested": {kept, hidden}}}
+	src := &fakeSource{byMarker: map[string][]github.PullRequest{" review-requested:@me": {kept, hidden}}}
 
 	list := dismissed.List{}
 	list.Add(github.Ref{Repo: "Acme/API", Number: 2}, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
 
 	for _, include := range []bool{false, true} {
-		entries, err := Build(context.Background(), src, Options{Config: config.Config{Required: 2}, Dismissed: list, IncludeDismissed: include})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var urls []string
-		for _, e := range entries {
-			urls = append(urls, e.PR.URL)
-		}
-		slices.Sort(urls)
+		result := build(t, src, Options{Dismissed: list, IncludeDismissed: include})
+		got := urls(result.Entries)
+		slices.Sort(got)
 		want := []string{"u/1"}
 		if include {
 			want = []string{"u/1", "u/2"}
 		}
-		if !slices.Equal(urls, want) {
-			t.Errorf("IncludeDismissed=%v: urls = %v, want %v", include, urls, want)
+		if !slices.Equal(got, want) {
+			t.Errorf("IncludeDismissed=%v: urls = %v, want %v", include, got, want)
 		}
 	}
 }
 
-func TestQueriesForMultipleTeams(t *testing.T) {
-	got := Queries("me", []string{"acme/payments", "other/web"}, map[string][]string{
-		"acme/payments": {"me", "a"},
-		"other/web":     {"b"},
-	})
-	want := []string{
-		"is:pr is:open archived:false draft:false user-review-requested:@me",
-		"is:pr is:open archived:false draft:false -author:@me reviewed-by:@me",
-		"is:pr is:open archived:false draft:false org:acme team-review-requested:acme/payments",
-		"is:pr is:open archived:false draft:false org:acme -author:@me -reviewed-by:@me (reviewed-by:a)",
-		"is:pr is:open archived:false draft:false org:other team-review-requested:other/web",
-		"is:pr is:open archived:false draft:false org:other -author:@me -reviewed-by:@me (reviewed-by:b)",
+func TestBuildUndismissesWhenAnotherTeamIsRequested(t *testing.T) {
+	// Dismissed after acme/web was asked, but acme/api was asked since.
+	p := pr(t, `{"url":"u/1","number":1,"repository":{"nameWithOwner":"acme/x"},"author":{"login":"dave"},
+		"reviewRequests":{"nodes":[
+			{"requestedReviewer":{"combinedSlug":"acme/web"}},
+			{"requestedReviewer":{"combinedSlug":"acme/api"}}]},
+		"timelineItems":{"nodes":[
+			{"__typename":"ReviewRequestedEvent","createdAt":"2026-01-01T00:00:00Z","requestedReviewer":{"combinedSlug":"acme/web"}},
+			{"__typename":"ReviewRequestedEvent","createdAt":"2026-01-03T00:00:00Z","requestedReviewer":{"combinedSlug":"acme/api"}}]}}`)
+	src := &fakeSource{
+		viewerTeams: []string{"acme/api", "acme/web"},
+		byMarker:    map[string][]github.PullRequest{" review-requested:@me": {p}},
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("Queries() =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-}
+	list := dismissed.List{}
+	list.Add(github.Ref{Repo: "acme/x", Number: 1}, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
 
-func TestBuildJudgesPRsByTheirReposSettings(t *testing.T) {
-	// Both PRs have the payments team requested and one payments approval.
-	// api uses the global settings (needs 2), so it stays; giving overrides
-	// required to 1, so it drops off.
-	const body = `,"author":{"login":"dave"},
-		"timelineItems":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/payments"}}]},
-		"latestOpinionatedReviews":{"nodes":[{"state":"APPROVED","author":{"login":"alice"}}]}}`
-	api := pr(t, `{"url":"u/api","repository":{"nameWithOwner":"acme/api"}`+body)
-	giving := pr(t, `{"url":"u/giving","repository":{"nameWithOwner":"acme/giving"}`+body)
-
-	required := 1
-	src := &fakeSource{byPrefix: map[string][]github.PullRequest{"reviewed-by:alice": {api, giving}}}
-	cfg := config.Config{Team: "acme/payments", Required: 2, Repos: map[string]config.RepoConfig{
-		"acme/giving": {Required: &required},
-	}}
-	entries, err := Build(context.Background(), src, Options{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].PR.URL != "u/api" {
-		t.Fatalf("Build() = %+v, want only u/api", entries)
-	}
-}
-
-func TestBuildSearchesEachTeamAndUsesTheReposTeam(t *testing.T) {
-	other := "acme/other"
-	none := ""
-	// Found by the payments team search, but the repo is configured for the
-	// other team, so payments approvals must not count and the other team's
-	// request must.
-	moved := pr(t, `{"url":"u/moved","repository":{"nameWithOwner":"acme/moved"},"author":{"login":"dave"},
-		"timelineItems":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/other"}}]},
-		"latestOpinionatedReviews":{"nodes":[{"state":"APPROVED","author":{"login":"alice"}}]}}`)
-	// Requested of the global team, but the repo tracks no team at all.
-	untracked := pr(t, `{"url":"u/untracked","repository":{"nameWithOwner":"acme/legacy"},"author":{"login":"dave"},
-		"reviewRequests":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/payments"}}]}}`)
-
-	src := &fakeSource{byPrefix: map[string][]github.PullRequest{
-		"reviewed-by:alice": {moved, untracked},
-	}}
-	cfg := config.Config{Team: "acme/payments", Required: 2, Repos: map[string]config.RepoConfig{
-		"acme/moved":  {Team: &other},
-		"acme/legacy": {Team: &none},
-	}}
-	entries, err := Build(context.Background(), src, Options{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].PR.URL != "u/moved" {
-		t.Fatalf("Build() = %+v, want only u/moved", entries)
-	}
-	if entries[0].Team != other || !slices.Equal(entries[0].Members, []string{"me", "zed"}) {
-		t.Errorf("entry team = %q members = %v", entries[0].Team, entries[0].Members)
-	}
-
-	var teamSearches []string
-	for _, q := range src.queries {
-		if strings.Contains(q, "team-review-requested:") {
-			teamSearches = append(teamSearches, q[strings.Index(q, "team-review-requested:"):])
-		}
-	}
-	slices.Sort(teamSearches)
-	if want := []string{"team-review-requested:acme/other", "team-review-requested:acme/payments"}; !slices.Equal(teamSearches, want) {
-		t.Errorf("team searches = %q, want %q", teamSearches, want)
+	result := build(t, src, Options{Dismissed: list})
+	if len(result.Entries) != 1 || result.Entries[0].Team != "acme/api" {
+		t.Fatalf("entries = %+v, want u/1 judged by acme/api", result.Entries)
 	}
 }
