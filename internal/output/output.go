@@ -61,8 +61,8 @@ type Terminal interface {
 
 // Table prints entries as a table on a terminal, or as tab-separated values
 // without a header when piped. The REVIEWS and FOR columns only appear when at
-// least one team is being tracked (globally or for a repo), and DISMISSED (how long ago, blank if not dismissed)
-// only with showDismissed.
+// least one team is being tracked, and DISMISSED (how long ago, blank if not
+// dismissed) only with showDismissed.
 func Table(t Terminal, entries []review.Entry, teams []string, showDismissed bool, now time.Time) error {
 	isTTY := t.IsTerminalOutput()
 	if len(entries) == 0 {
@@ -99,7 +99,7 @@ func Table(t Terminal, entries []review.Entry, teams []string, showDismissed boo
 		tp.AddField(label, tableprinter.WithTruncate(nil), tableprinter.WithColor(linkTo(e.PR.URL, isTTY)))
 		if len(teams) > 0 {
 			tp.AddField(reviews(e), tableprinter.WithTruncate(nil))
-			tp.AddField(e.Reason(), tableprinter.WithTruncate(nil))
+			tp.AddField(waitingOn(e, org), tableprinter.WithTruncate(nil))
 		}
 		tp.AddField(age(now.Sub(e.PR.UpdatedAt)), tableprinter.WithTruncate(nil))
 		if showDismissed {
@@ -114,6 +114,18 @@ func Table(t Terminal, entries []review.Entry, teams []string, showDismissed boo
 		tp.EndRow()
 	}
 	return tp.Render()
+}
+
+// waitingOn is what the FOR column shows: "you" for a direct request, or the
+// team, without its org when every tracked team shares one.
+func waitingOn(e review.Entry, org string) string {
+	if e.Reason() == "you" {
+		return "you"
+	}
+	if org != "" {
+		return strings.TrimPrefix(e.Team, org+"/")
+	}
+	return e.Team
 }
 
 // commonOrg is the org shared by every team, which repo names can safely drop

@@ -15,27 +15,42 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// DefaultRequired is the approvals a team needs when it's set with 1.x's
+// top-level `team` and no `required`.
 const DefaultRequired = 2
 
 // Config is read from ~/.config/gh-team-reviews/config.yml. Every field is
-// optional; command-line flags override whatever is set here.
+// optional.
 type Config struct {
-	// Team to track as "org/slug". When empty, only direct review requests
-	// are listed.
-	Team string `yaml:"team"`
-	// Team approvals needed before a team-requested PR drops off the list.
-	Required int `yaml:"required"`
-	// Repos overrides team and required for individual repos, keyed by
-	// "owner/name". Load lowercases the keys, so look repos up with For.
+	// Teams changes how individual teams are tracked, keyed by "org/slug".
+	// Load lowercases the keys, so look teams up with Required and Ignored.
+	Teams map[string]TeamConfig `yaml:"teams"`
+	// Repos changes the settings for individual repos, keyed by
+	// "owner/name". Load lowercases the keys.
 	Repos map[string]RepoConfig `yaml:"repos"`
+
+	// LegacyTeam and LegacyRequired are 1.x's single tracked team, `team` and
+	// `required`. Load moves them into Teams, so they're empty afterwards.
+	LegacyTeam     string `yaml:"team"`
+	LegacyRequired *int   `yaml:"required"`
 }
 
-// RepoConfig overrides the global settings for one repo. Fields are pointers
-// so that "not set" (inherit the global value) differs from `team: ""` (track
-// no team for this repo).
+// TeamConfig changes how one team is tracked. Without one, a team you're on
+// follows GitHub's rule: its PRs are listed while its review request is
+// pending, which ends when any member reviews.
+type TeamConfig struct {
+	// Required, when set, counts the team's approvals instead: its PRs stay
+	// listed until this many members have approved.
+	Required *int `yaml:"required"`
+	// Ignore leaves the team's review requests off the list.
+	Ignore bool `yaml:"ignore"`
+}
+
+// RepoConfig changes the settings for one repo.
 type RepoConfig struct {
-	Team     *string `yaml:"team"`
-	Required *int    `yaml:"required"`
+	// Required replaces the approvals needed in this repo, for teams that
+	// count approvals.
+	Required *int `yaml:"required"`
 }
 
 // DefaultPath honors $XDG_CONFIG_HOME and otherwise uses ~/.config on every
@@ -49,9 +64,10 @@ func DefaultPath() string {
 	return filepath.Join(dir, "gh-team-reviews", "config.yml")
 }
 
-// Load reads the config at path. A missing file is not an error.
+// Load reads and validates the config at path. A missing file is not an
+// error.
 func Load(path string) (Config, error) {
-	cfg := Config{Required: DefaultRequired}
+	var cfg Config
 
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -66,88 +82,127 @@ func Load(path string) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return cfg, fmt.Errorf("reading %s: %w", path, err)
 	}
-	// GitHub treats repo names case-insensitively, so match them that way.
-	repos := make(map[string]RepoConfig, len(cfg.Repos))
-	for name, repo := range cfg.Repos {
-		key := strings.ToLower(name)
-		if _, dup := repos[key]; dup {
-			return cfg, fmt.Errorf("reading %s: repo %q is listed more than once", path, name)
-		}
-		repos[key] = repo
+	if err := cfg.normalize(); err != nil {
+		return cfg, fmt.Errorf("reading %s: %w", path, err)
 	}
-	cfg.Repos = repos
+	if err := cfg.Validate(); err != nil {
+		return cfg, fmt.Errorf("reading %s: %w", path, err)
+	}
 	return cfg, nil
 }
 
-// For returns the team and required approvals that apply to a repo: its own
-// override where set, otherwise the global value. repo is "owner/name" in any
-// case.
-func (c Config) For(repo string) (team string, required int) {
-	team, required = c.Team, c.Required
-	if r, ok := c.Repos[strings.ToLower(repo)]; ok {
-		if r.Team != nil {
-			team = *r.Team
-		}
-		if r.Required != nil {
-			required = *r.Required
-		}
+// normalize lowercases team and repo names, since GitHub matches them
+// case-insensitively, and moves 1.x's top-level team into Teams.
+func (c *Config) normalize() error {
+	teams, err := lowerKeys("teams", c.Teams)
+	if err != nil {
+		return err
 	}
-	return team, required
+	repos, err := lowerKeys("repos", c.Repos)
+	if err != nil {
+		return err
+	}
+	c.Teams, c.Repos = teams, repos
+
+	if c.LegacyTeam == "" {
+		if c.LegacyRequired != nil {
+			return errors.New("required: set it per team under teams: instead")
+		}
+		return nil
+	}
+	if err := ValidateTeam(c.LegacyTeam); err != nil {
+		return fmt.Errorf("team: %w", err)
+	}
+	team := strings.ToLower(c.LegacyTeam)
+	if _, dup := c.Teams[team]; dup {
+		return fmt.Errorf("team: %s is also listed under teams:", c.LegacyTeam)
+	}
+	required := DefaultRequired
+	if c.LegacyRequired != nil {
+		required = *c.LegacyRequired
+	}
+	c.Teams[team] = TeamConfig{Required: &required}
+	c.LegacyTeam, c.LegacyRequired = "", nil
+	return nil
 }
 
-// Teams returns every distinct team that is tracked, globally or by a repo
-// override, sorted so searches run in a stable order.
-func (c Config) Teams() []string {
-	set := map[string]bool{}
-	if c.Team != "" {
-		set[c.Team] = true
-	}
-	for _, r := range c.Repos {
-		if r.Team != nil && *r.Team != "" {
-			set[*r.Team] = true
+func lowerKeys[V any](field string, m map[string]V) (map[string]V, error) {
+	out := make(map[string]V, len(m))
+	for name, v := range m {
+		key := strings.ToLower(name)
+		if _, dup := out[key]; dup {
+			return nil, fmt.Errorf("%s: %q is listed more than once", field, name)
 		}
+		out[key] = v
 	}
-	teams := make([]string, 0, len(set))
-	for team := range set {
-		teams = append(teams, team)
-	}
-	slices.Sort(teams)
-	return teams
+	return out, nil
 }
 
 func (c Config) Validate() error {
-	if err := validate(c.Team, c.Required); err != nil {
-		return err
+	for _, name := range slices.Sorted(maps.Keys(c.Teams)) {
+		if err := ValidateTeam(name); err != nil {
+			return fmt.Errorf("teams: %w", err)
+		}
+		t := c.Teams[name]
+		if t.Ignore && t.Required != nil {
+			return fmt.Errorf("teams.%s: can't set both ignore and required", name)
+		}
+		if t.Required != nil && *t.Required < 1 {
+			return fmt.Errorf("teams.%s: required must be at least 1, got %d", name, *t.Required)
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(c.Repos)) {
-		org, repo, ok := strings.Cut(name, "/")
-		if !ok || org == "" || repo == "" || strings.Contains(repo, "/") {
+		owner, repo, ok := strings.Cut(name, "/")
+		if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 			return fmt.Errorf("repos: key must look like OWNER/NAME, got %q", name)
 		}
-		r := c.Repos[name]
-		team, required := c.Team, c.Required
-		if r.Team != nil {
-			team = *r.Team
-		}
-		if r.Required != nil {
-			required = *r.Required
-		}
-		if err := validate(team, required); err != nil {
-			return fmt.Errorf("repos.%s: %w", name, err)
+		if r := c.Repos[name].Required; r != nil && *r < 1 {
+			return fmt.Errorf("repos.%s: required must be at least 1, got %d", name, *r)
 		}
 	}
 	return nil
 }
 
-func validate(team string, required int) error {
-	if team != "" {
-		org, slug, ok := strings.Cut(team, "/")
-		if !ok || org == "" || slug == "" || strings.Contains(slug, "/") {
-			return fmt.Errorf("team must look like ORG/TEAM, got %q", team)
-		}
-	}
-	if required < 1 {
-		return fmt.Errorf("required must be at least 1, got %d", required)
+// ValidateTeam checks that team looks like "org/slug".
+func ValidateTeam(team string) error {
+	org, slug, ok := strings.Cut(team, "/")
+	if !ok || org == "" || slug == "" || strings.Contains(slug, "/") {
+		return fmt.Errorf("team must look like ORG/TEAM, got %q", team)
 	}
 	return nil
+}
+
+// Required returns how many approvals team needs before its PRs drop off,
+// or 0 if it follows GitHub's rule. team is "org/slug" in any case.
+func (c Config) Required(team string) int {
+	if t, ok := c.Teams[strings.ToLower(team)]; ok && t.Required != nil {
+		return *t.Required
+	}
+	return 0
+}
+
+// Ignored reports whether team's review requests are left off the list.
+func (c Config) Ignored(team string) bool {
+	return c.Teams[strings.ToLower(team)].Ignore
+}
+
+// RepoRequired returns the approvals a repo overrides for teams that count
+// approvals, or 0 if it doesn't. repo is "owner/name" in any case.
+func (c Config) RepoRequired(repo string) int {
+	if r, ok := c.Repos[strings.ToLower(repo)]; ok && r.Required != nil {
+		return *r.Required
+	}
+	return 0
+}
+
+// ListedTeams returns the teams named under teams: that aren't ignored,
+// sorted. They're tracked whether or not you're on them.
+func (c Config) ListedTeams() []string {
+	var teams []string
+	for _, name := range slices.Sorted(maps.Keys(c.Teams)) {
+		if !c.Teams[name].Ignore {
+			teams = append(teams, name)
+		}
+	}
+	return teams
 }

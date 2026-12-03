@@ -1,6 +1,9 @@
 package github
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // PullRequest is the subset of a GitHub pull request needed to decide whether
 // it still needs the viewer's review.
@@ -110,17 +113,23 @@ func (pr PullRequest) PendingUsers() []string {
 // a team's request as soon as one member reviews, so the timeline is the
 // only record that the team was asked.
 func (pr PullRequest) TeamRequestedAt(team string) (time.Time, bool) {
-	e, ok := pr.lastRequestEvent(func(_, slug string) bool { return slug == team })
+	e, ok := pr.lastRequestEvent(func(_, slug string) bool { return strings.EqualFold(slug, team) })
 	if ok {
 		return e.CreatedAt, !e.removed()
 	}
 	// Pending, but requested before the timeline window we fetched.
+	return time.Time{}, pr.TeamPending(team)
+}
+
+// TeamPending reports whether team ("org/slug", in any case) has an
+// outstanding review request.
+func (pr PullRequest) TeamPending(team string) bool {
 	for _, node := range pr.ReviewRequests.Nodes {
-		if r := node.RequestedReviewer; r != nil && r.CombinedSlug == team {
-			return time.Time{}, true
+		if r := node.RequestedReviewer; r != nil && r.CombinedSlug != "" && strings.EqualFold(r.CombinedSlug, team) {
+			return true
 		}
 	}
-	return time.Time{}, false
+	return false
 }
 
 // lastRequestEvent returns the most recent request or removal event for the

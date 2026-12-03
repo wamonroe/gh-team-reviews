@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -69,7 +70,8 @@ type pageInfo struct {
 
 // Client talks to GitHub using the credentials gh is already logged in with.
 type Client struct {
-	gql *api.GraphQLClient
+	gql  *api.GraphQLClient
+	rest *api.RESTClient
 }
 
 func NewClient() (*Client, error) {
@@ -77,7 +79,11 @@ func NewClient() (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{gql: gql}, nil
+	rest, err := api.DefaultRESTClient()
+	if err != nil {
+		return nil, err
+	}
+	return &Client{gql: gql, rest: rest}, nil
 }
 
 func (c *Client) Viewer(ctx context.Context) (string, error) {
@@ -201,5 +207,33 @@ func (c *Client) SearchPullRequests(ctx context.Context, query, viewer string) (
 			return results, nil
 		}
 		cursor = &resp.Search.PageInfo.EndCursor
+	}
+}
+
+// teamsPerPage is the most GitHub returns per page of the user's teams.
+const teamsPerPage = 100
+
+// ViewerTeams returns every team the viewer is on, across all their
+// organizations, as lowercase "org/slug". It needs the read:org scope, which
+// `gh auth login` grants by default.
+func (c *Client) ViewerTeams(ctx context.Context) ([]string, error) {
+	var teams []string
+	for page := 1; ; page++ {
+		var resp []struct {
+			Slug         string `json:"slug"`
+			Organization struct {
+				Login string `json:"login"`
+			} `json:"organization"`
+		}
+		path := fmt.Sprintf("user/teams?per_page=%d&page=%d", teamsPerPage, page)
+		if err := c.rest.DoWithContext(ctx, http.MethodGet, path, nil, &resp); err != nil {
+			return nil, fmt.Errorf("looking up your teams: %w", err)
+		}
+		for _, t := range resp {
+			teams = append(teams, strings.ToLower(t.Organization.Login+"/"+t.Slug))
+		}
+		if len(resp) < teamsPerPage {
+			return teams, nil
+		}
 	}
 }

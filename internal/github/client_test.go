@@ -260,3 +260,52 @@ func TestSearchPullRequests(t *testing.T) {
 		t.Errorf("second page cursor = %v, want c1", second["cursor"])
 	}
 }
+
+// fakeREST answers GET requests by URL path and query.
+type fakeREST struct {
+	t     *testing.T
+	pages map[string]string
+	seen  []string
+}
+
+func (f *fakeREST) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.t.Helper()
+	url := r.URL.Path + "?" + r.URL.RawQuery
+	f.seen = append(f.seen, url)
+	body, ok := f.pages[url]
+	if !ok {
+		f.t.Fatalf("unexpected request %s %s", r.Method, url)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    r,
+	}, nil
+}
+
+func TestViewerTeamsPaginatesAndLowercases(t *testing.T) {
+	full := make([]string, teamsPerPage)
+	for i := range full {
+		full[i] = `{"slug":"t","organization":{"login":"Acme"}}`
+	}
+	fake := &fakeREST{t: t, pages: map[string]string{
+		"/user/teams?per_page=100&page=1": "[" + strings.Join(full, ",") + "]",
+		"/user/teams?per_page=100&page=2": `[{"slug":"web","organization":{"login":"Other"}}]`,
+	}}
+	rest, err := api.NewRESTClient(api.ClientOptions{Host: "github.com", AuthToken: "test-token", Transport: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := (&Client{rest: rest}).ViewerTeams(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != teamsPerPage+1 || got[0] != "acme/t" || got[teamsPerPage] != "other/web" {
+		t.Errorf("ViewerTeams() = %d teams, first %q, last %q", len(got), got[0], got[len(got)-1])
+	}
+	if len(fake.seen) != 2 {
+		t.Errorf("made %d requests, want 2: %v", len(fake.seen), fake.seen)
+	}
+}

@@ -8,11 +8,26 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `repos:` in the config file to override `team` and `required` for individual
-  repos. A repo can use a different team, a different number of required
-  approvals, or `team: ""` to list only direct requests. Every configured team
-  is searched, and each PR is judged by its repo's settings.
-- `team` in `--json` output, the team the PR was judged against.
+- PRs requested of every team you're on are listed, not just the configured
+  one. A team follows GitHub's rule unless configured otherwise: its PRs are
+  listed while its review request is pending, until any member reviews.
+- `teams:` in the config file to set a team's `required` approvals (counting
+  approvals instead of following GitHub's rule), `ignore` a team, or track a
+  team you're not on.
+- `repos:` in the config file to override `required` for individual repos,
+  for teams that count approvals.
+- `team` in `--json` output, the team the PR is waiting on.
+
+### Changed
+
+- The FOR column shows the team a PR is waiting on instead of `team`.
+- `--team` lists only that team's requests and yours, following the team's
+  configured rule. `--team=""` still lists only direct requests.
+- `--required` makes every tracked team count approvals.
+- The 1.x `team` and `required` settings are read as a `teams:` entry.
+  `required` without `team` is now an error.
+- Finding your teams needs the `read:org` scope, which `gh auth login` grants
+  by default.
 
 ## [1.0.0] - 2026-10-27
 

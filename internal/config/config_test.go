@@ -17,50 +17,124 @@ func write(t *testing.T, contents string) string {
 	return path
 }
 
-func TestLoadMissingFileUsesDefaults(t *testing.T) {
-	cfg, err := Load(filepath.Join(t.TempDir(), "nope.yml"))
+func load(t *testing.T, contents string) Config {
+	t.Helper()
+	cfg, err := Load(write(t, contents))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Team != "" || cfg.Required != DefaultRequired || len(cfg.Repos) != 0 {
-		t.Errorf("Load() = %+v", cfg)
-	}
+	return cfg
 }
 
-func TestLoadEmptyFileUsesDefaults(t *testing.T) {
-	cfg, err := Load(write(t, ""))
+func TestLoadMissingOrEmptyFile(t *testing.T) {
+	missing, err := Load(filepath.Join(t.TempDir(), "nope.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Team != "" || cfg.Required != DefaultRequired || len(cfg.Repos) != 0 {
-		t.Errorf("Load() = %+v", cfg)
+	for _, cfg := range []Config{missing, load(t, "")} {
+		if len(cfg.Teams) != 0 || len(cfg.Repos) != 0 || cfg.ListedTeams() != nil {
+			t.Errorf("Load() = %+v, want empty", cfg)
+		}
 	}
 }
 
-func TestLoadReadsFields(t *testing.T) {
-	cfg, err := Load(write(t, "team: acme/payments\nrequired: 3\n"))
-	if err != nil {
-		t.Fatal(err)
+func TestLoadReadsTeams(t *testing.T) {
+	cfg := load(t, `teams:
+  Acme/Payments:
+    required: 3
+  acme/everyone:
+    ignore: true
+  other/web: {}
+`)
+	tests := []struct {
+		team     string
+		required int
+		ignored  bool
+	}{
+		{"acme/payments", 3, false},
+		{"ACME/PAYMENTS", 3, false}, // matched case-insensitively
+		{"acme/everyone", 0, true},
+		{"other/web", 0, false}, // listed, but follows GitHub's rule
+		{"acme/unlisted", 0, false},
 	}
-	if cfg.Team != "acme/payments" || cfg.Required != 3 {
-		t.Errorf("Load() = %+v", cfg)
+	for _, tt := range tests {
+		if got := cfg.Required(tt.team); got != tt.required {
+			t.Errorf("Required(%q) = %d, want %d", tt.team, got, tt.required)
+		}
+		if got := cfg.Ignored(tt.team); got != tt.ignored {
+			t.Errorf("Ignored(%q) = %v, want %v", tt.team, got, tt.ignored)
+		}
+	}
+	if got, want := cfg.ListedTeams(), []string{"acme/payments", "other/web"}; !slices.Equal(got, want) {
+		t.Errorf("ListedTeams() = %v, want %v", got, want)
 	}
 }
 
-func TestLoadKeepsDefaultRequiredWhenOmitted(t *testing.T) {
-	cfg, err := Load(write(t, "team: acme/payments\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Required != DefaultRequired {
-		t.Errorf("Required = %d, want %d", cfg.Required, DefaultRequired)
+func TestLoadReadsRepoOverrides(t *testing.T) {
+	cfg := load(t, "repos:\n  Acme/Giving:\n    required: 1\n  acme/other: {}\n")
+	tests := map[string]int{"acme/giving": 1, "ACME/GIVING": 1, "acme/other": 0, "acme/unlisted": 0}
+	for repo, want := range tests {
+		if got := cfg.RepoRequired(repo); got != want {
+			t.Errorf("RepoRequired(%q) = %d, want %d", repo, got, want)
+		}
 	}
 }
 
-func TestLoadRejectsUnknownFields(t *testing.T) {
-	_, err := Load(write(t, "teem: acme/payments\n"))
-	if err == nil || !strings.Contains(err.Error(), "teem") {
-		t.Errorf("Load() error = %v, want unknown field error", err)
+func TestLoadMovesLegacyTeamIntoTeams(t *testing.T) {
+	tests := map[string]int{
+		"team: Acme/Payments\nrequired: 3\n": 3,
+		"team: acme/payments\n":              DefaultRequired,
+	}
+	for contents, want := range tests {
+		cfg := load(t, contents)
+		if got := cfg.Required("acme/payments"); got != want {
+			t.Errorf("%q: Required() = %d, want %d", contents, got, want)
+		}
+		if cfg.LegacyTeam != "" || cfg.LegacyRequired != nil {
+			t.Errorf("%q: legacy fields not cleared: %+v", contents, cfg)
+		}
+		if got := cfg.ListedTeams(); !slices.Equal(got, []string{"acme/payments"}) {
+			t.Errorf("%q: ListedTeams() = %v", contents, got)
+		}
+	}
+}
+
+func TestLoadRejects(t *testing.T) {
+	tests := map[string]string{
+		"teem: acme/payments\n":                                  "teem",
+		"repos:\n  acme/api:\n    requird: 1\n":                  "requird",
+		"repos:\n  acme/api:\n    team: acme/web\n":              "team", // 1.x-era per-repo team is gone
+		"teams:\n  acme/a:\n    requird: 1\n":                    "requird",
+		"required: 2\n":                                          "teams:",
+		"team: payments\n":                                       "ORG/TEAM",
+		"team: acme/payments\nteams:\n  ACME/payments: {}\n":     "also listed",
+		"teams:\n  acme/a: {}\n  ACME/a: {}\n":                   "more than once",
+		"repos:\n  acme/api: {}\n  ACME/api: {}\n":               "more than once",
+		"teams:\n  payments: {}\n":                               "ORG/TEAM",
+		"teams:\n  acme/a:\n    required: 0\n":                   "at least 1",
+		"teams:\n  acme/a:\n    required: 2\n    ignore: true\n": "both",
+		"team: acme/a\nrequired: 0\n":                            "at least 1",
+		"repos:\n  acme: {}\n":                                   "OWNER/NAME",
+		"repos:\n  acme/a/b: {}\n":                               "OWNER/NAME",
+		"repos:\n  acme/api:\n    required: 0\n":                 "at least 1",
+	}
+	for contents, want := range tests {
+		if _, err := Load(write(t, contents)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Load(%q) error = %v, want one mentioning %q", contents, err, want)
+		}
+	}
+}
+
+func TestValidateTeam(t *testing.T) {
+	for _, team := range []string{"acme/payments", "Acme/Payments"} {
+		if err := ValidateTeam(team); err != nil {
+			t.Errorf("ValidateTeam(%q) = %v", team, err)
+		}
+	}
+	for _, team := range []string{"payments", "acme/", "/payments", "acme/pay/ments", ""} {
+		if err := ValidateTeam(team); err == nil {
+			t.Errorf("ValidateTeam(%q) = nil, want error", team)
+		}
 	}
 }
 
@@ -68,126 +142,5 @@ func TestDefaultPathHonorsXDG(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "/tmp/xdg")
 	if got := DefaultPath(); got != "/tmp/xdg/gh-team-reviews/config.yml" {
 		t.Errorf("DefaultPath() = %q", got)
-	}
-}
-
-func TestValidate(t *testing.T) {
-	valid := []Config{
-		{Required: 1},
-		{Team: "acme/payments", Required: 2},
-	}
-	for _, c := range valid {
-		if err := c.Validate(); err != nil {
-			t.Errorf("Validate(%+v) = %v", c, err)
-		}
-	}
-
-	invalid := []Config{
-		{Team: "payments", Required: 2},
-		{Team: "acme/", Required: 2},
-		{Team: "/payments", Required: 2},
-		{Team: "acme/pay/ments", Required: 2},
-		{Team: "acme/payments", Required: 0},
-	}
-	for _, c := range invalid {
-		if err := c.Validate(); err == nil {
-			t.Errorf("Validate(%+v) = nil, want error", c)
-		}
-	}
-}
-
-const withRepos = `team: acme/payments
-required: 2
-repos:
-  Acme/Giving:
-    required: 1
-  acme/other:
-    team: acme/other-team
-  acme/legacy:
-    team: ""
-`
-
-func TestLoadReadsRepoOverrides(t *testing.T) {
-	cfg, err := Load(write(t, withRepos))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-
-	tests := []struct {
-		repo     string
-		team     string
-		required int
-	}{
-		{"acme/giving", "acme/payments", 1},
-		{"ACME/GIVING", "acme/payments", 1}, // matched case-insensitively
-		{"acme/other", "acme/other-team", 2},
-		{"acme/legacy", "", 2}, // explicit empty team differs from unset
-		{"acme/unlisted", "acme/payments", 2},
-	}
-	for _, tt := range tests {
-		team, required := cfg.For(tt.repo)
-		if team != tt.team || required != tt.required {
-			t.Errorf("For(%q) = %q, %d; want %q, %d", tt.repo, team, required, tt.team, tt.required)
-		}
-	}
-
-	want := []string{"acme/other-team", "acme/payments"}
-	if got := cfg.Teams(); !slices.Equal(got, want) {
-		t.Errorf("Teams() = %v, want %v", got, want)
-	}
-}
-
-func TestTeamsWithoutGlobalTeam(t *testing.T) {
-	cfg, err := Load(write(t, "repos:\n  acme/api:\n    team: acme/web\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := cfg.Teams(); !slices.Equal(got, []string{"acme/web"}) {
-		t.Errorf("Teams() = %v", got)
-	}
-}
-
-func TestLoadRejectsUnknownRepoFields(t *testing.T) {
-	_, err := Load(write(t, "repos:\n  acme/api:\n    requird: 1\n"))
-	if err == nil || !strings.Contains(err.Error(), "requird") {
-		t.Errorf("Load() error = %v, want unknown field error", err)
-	}
-}
-
-func TestLoadRejectsRepoListedTwice(t *testing.T) {
-	_, err := Load(write(t, "repos:\n  acme/api:\n    required: 1\n  ACME/api:\n    required: 2\n"))
-	if err == nil || !strings.Contains(err.Error(), "more than once") {
-		t.Errorf("Load() error = %v, want duplicate error", err)
-	}
-}
-
-func TestValidateRepoOverrides(t *testing.T) {
-	str := func(s string) *string { return &s }
-	num := func(n int) *int { return &n }
-
-	valid := Config{Team: "acme/payments", Required: 2, Repos: map[string]RepoConfig{
-		"acme/a": {Team: str("")},
-		"acme/b": {Team: str("acme/web"), Required: num(1)},
-	}}
-	if err := valid.Validate(); err != nil {
-		t.Errorf("Validate() = %v", err)
-	}
-
-	invalid := map[string]RepoConfig{
-		"acme":       {},
-		"acme/a/b":   {},
-		"acme/api":   {Team: str("payments")},
-		"acme/api2":  {Required: num(0)},
-		"/api":       {},
-		"acme/api3/": {},
-	}
-	for name, repo := range invalid {
-		cfg := Config{Required: 2, Repos: map[string]RepoConfig{name: repo}}
-		if err := cfg.Validate(); err == nil {
-			t.Errorf("Validate(%q: %+v) = nil, want error", name, repo)
-		}
 	}
 }

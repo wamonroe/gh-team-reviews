@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,7 +49,7 @@ func entries(t *testing.T) []review.Entry {
 				"url":"https://github.com/acme/api/pull/12","updatedAt":"2026-10-06T11:15:00Z",
 				"author":{"login":"dave"},"repository":{"nameWithOwner":"acme/api"},
 				"reviewRequests":{"nodes":[{"requestedReviewer":{"login":"me"}}]}}`),
-			Viewer: "me", Team: "acme/payments", Members: members, Required: 2,
+			Viewer: "me",
 		},
 		{
 			PR: pr(t, `{"number":345,"title":"Remove legacy 決済 flow and dead code","url":"https://github.com/other/web/pull/345",
@@ -69,9 +70,9 @@ func TestTableTTY(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := "PR             REVIEWS  FOR   UPDATED  DISMISSED  AUTHOR  TITLE\n" +
-		link("https://github.com/acme/api/pull/12", "api#12") + "         0/1      you   45m                 dave    Retry failed webhoo...\n" +
-		link("https://github.com/other/web/pull/345", "other/web#345") + "  1/2      team  3d       5h         erin    Remove legacy 決済 ...\n"
+	want := "PR             REVIEWS  FOR       UPDATED  DISMISSED  AUTHOR  TITLE\n" +
+		link("https://github.com/acme/api/pull/12", "api#12") + "         0/1      you       45m                 dave    Retry failed we...\n" +
+		link("https://github.com/other/web/pull/345", "other/web#345") + "  1/2      payments  3d       5h         erin    Remove legacy ... \n"
 	if got := term.out.String(); got != want {
 		t.Errorf("Table() =\n%s\nwant\n%s\n(%q)", got, want, got)
 	}
@@ -125,7 +126,7 @@ func TestJSON(t *testing.T) {
     "reason": "you",
     "approvals": [],
     "required": 1,
-    "team": "acme/payments"
+    "team": ""
   },
   {
     "url": "https://github.com/other/web/pull/345",
@@ -168,5 +169,15 @@ func TestCommonOrg(t *testing.T) {
 		if got := commonOrg(tt.teams); got != tt.want {
 			t.Errorf("commonOrg(%v) = %q, want %q", tt.teams, got, tt.want)
 		}
+	}
+}
+
+func TestWaitingOnShowsFullTeamAcrossOrgs(t *testing.T) {
+	term := &fakeTerminal{tty: true, width: 120}
+	if err := Table(term, entries(t)[1:], []string{"acme/payments", "other/web"}, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := term.out.String(); !strings.Contains(got, "1/2      acme/payments  3d") {
+		t.Errorf("Table() =\n%s\nwant FOR to show acme/payments", got)
 	}
 }

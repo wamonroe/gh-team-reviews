@@ -342,3 +342,48 @@ func TestDismissedUsesEntrysTeam(t *testing.T) {
 		t.Error("a request from a different team shouldn't undo the dismissal")
 	}
 }
+
+func TestNeedsReviewUnderGitHubsRule(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+		want bool
+	}{
+		{
+			name: "team request pending",
+			json: `{"author":{"login":"dave"},
+				"reviewRequests":{"nodes":[{"requestedReviewer":{"combinedSlug":"ACME/payments"}}]}}`,
+			want: true,
+		},
+		{
+			name: "request cleared by any member's review, even with no approvals",
+			json: `{"author":{"login":"dave"},
+				"timelineItems":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/payments"}}]}}`,
+			want: false,
+		},
+		{
+			name: "pending, but the viewer approved (as a non-member)",
+			json: `{"author":{"login":"dave"},
+				"reviewRequests":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/payments"}}]},
+				"viewerDecisions":{"nodes":[{"submittedAt":"2026-01-02T00:00:00Z"}]}}`,
+			want: false,
+		},
+		{
+			name: "another team pending",
+			json: `{"author":{"login":"dave"},
+				"reviewRequests":{"nodes":[{"requestedReviewer":{"combinedSlug":"acme/other"}}]}}`,
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := Entry{PR: pr(t, tt.json), Viewer: "me", Team: team}
+			if got := e.NeedsReview(); got != tt.want {
+				t.Errorf("NeedsReview() = %v, want %v", got, tt.want)
+			}
+			if e.RequiredApprovals() != 1 || len(e.Approvals()) != 0 {
+				t.Errorf("reviews = %v/%d, want 0/1", e.Approvals(), e.RequiredApprovals())
+			}
+		})
+	}
+}
